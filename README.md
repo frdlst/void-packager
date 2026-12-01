@@ -34,6 +34,9 @@ Logic lives here; triggers and secrets live in the fork's
   `_commit` and versioned by its UTC committer date (`YYYYMMDD.HHMMSS`).
   On a new version it bumps `version`/`revision` and every per-arch checksum on
   `update/<pkg>` (recreated from `master` each run), then opens an auto-merging PR.
+  Without a new version, it revbumps the package if its published build needs a
+  soname that is no longer in `common/shlibs` (upstream soname bump).
+  Since `sync` force-pushes `master`, this runs right after every rebase onto upstream.
 - `scripts/build.sh`: builds each listed package whose template version is newer
   than the published one. Never older or equal, so rewritten history can't downgrade.
 - `scripts/publish.sh`: adds the builds to the release's signed index and deletes

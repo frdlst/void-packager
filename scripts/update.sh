@@ -1,7 +1,8 @@
 #!/bin/bash
-# update.sh: for each listed package with a newer upstream version, bump the
-# template on update/<pkg> (fresh from the current HEAD) and open or refresh an
-# auto-merging PR. update.sh <pkg> does a single package.
+# update.sh: for each listed package with a newer upstream version, or whose
+# published build needs sonames no longer in common/shlibs, bump the template
+# (or revbump it) on update/<pkg> (fresh from the current HEAD) and open or
+# refresh an auto-merging PR. update.sh <pkg> does a single package.
 # Runs as `builder` from the void-packages root, on master. Needs GH_TOKEN.
 set -euo pipefail
 
@@ -33,35 +34,56 @@ if [ -n "$git" ]; then
 else
 	new=$(./xbps-src update-check "$pkg" | sed -n "s/^$pkg-.* -> $pkg-//p" | sort -V | tail -n1)
 fi
-if [ -z "$new" ]; then
-	echo "$pkg: up to date"
-	exit 0
-fi
-echo "$pkg: updating to $new"
+if [ -n "$new" ]; then
+	echo "$pkg: updating to $new"
+	title="$pkg: update to $new."
+	git checkout -qB "update/$pkg" master
+	sed -i -e "s/^version=.*/version=$new/" -e "s/^revision=.*/revision=1/" "$template"
+	[ -z "$git" ] || sed -i "s/^_commit=.*/_commit=$commit/" "$template"
 
-git checkout -qB "update/$pkg" master
-sed -i -e "s/^version=.*/version=$new/" -e "s/^revision=.*/revision=1/" "$template"
-[ -z "$git" ] || sed -i "s/^_commit=.*/_commit=$commit/" "$template"
-
-# xgensum can't handle per-arch checksums inside case blocks, so for every arch
-# hash each distfile and swap in the new sum. `show` (unlike show-avail) works
-# for nocross packages; archs without distfiles contribute nothing.
-# shortcut: plain sha256 only, no "@" content checksums; extend if a listed package uses them.
-declare -A sums
-for profile in common/cross-profiles/*.sh; do
-	arch=$(basename "$profile" .sh)
-	mapfile -t urls < <(./xbps-src -a "$arch" show "$pkg" | sed -n 's/^distfiles:\t*//p')
-	mapfile -t old < <(./xbps-src -a "$arch" show "$pkg" | sed -n 's/^checksum:\t*//p')
-	[ ${#urls[@]} -eq ${#old[@]} ] || { echo "$pkg/$arch: distfiles/checksum count mismatch" >&2; exit 1; }
-	for i in "${!urls[@]}"; do
-		u=${urls[i]%%>*}
-		[ -n "${sums[$u]:-}" ] || sums[$u]=$(curl -fsSL "$u" | sha256sum | cut -d' ' -f1)
-		sed -i "s/${old[i]}/${sums[$u]}/" "$template"
+	# xgensum can't handle per-arch checksums inside case blocks, so for every arch
+	# hash each distfile and swap in the new sum. `show` (unlike show-avail) works
+	# for nocross packages; archs without distfiles contribute nothing.
+	# shortcut: plain sha256 only, no "@" content checksums; extend if a listed package uses them.
+	declare -A sums
+	for profile in common/cross-profiles/*.sh; do
+		arch=$(basename "$profile" .sh)
+		mapfile -t urls < <(./xbps-src -a "$arch" show "$pkg" | sed -n 's/^distfiles:\t*//p')
+		mapfile -t old < <(./xbps-src -a "$arch" show "$pkg" | sed -n 's/^checksum:\t*//p')
+		[ ${#urls[@]} -eq ${#old[@]} ] || { echo "$pkg/$arch: distfiles/checksum count mismatch" >&2; exit 1; }
+		for i in "${!urls[@]}"; do
+			u=${urls[i]%%>*}
+			[ -n "${sums[$u]:-}" ] || sums[$u]=$(curl -fsSL "$u" | sha256sum | cut -d' ' -f1)
+			sed -i "s/${old[i]}/${sums[$u]}/" "$template"
+		done
 	done
-done
-[ ${#sums[@]} -gt 0 ] || { echo "$pkg: no distfiles found" >&2; exit 1; }
+	[ ${#sums[@]} -gt 0 ] || { echo "$pkg: no distfiles found" >&2; exit 1; }
+else
+	# Upstream soname bumps break the published build without a new version.
+	# Only check what the template would build: a newer template is pending a build.
+	idx=$(mktemp -d)
+	trap 'rm -rf "${tmp:-}" "$idx"' EXIT
+	curl -fsSL -o "$idx/x86_64-repodata" https://github.com/frdlst/void-packager/releases/download/repo/x86_64-repodata
+	show=$(./xbps-src show "$pkg")
+	rev=$(sed -n 's/^revision:\t*//p' <<<"$show")
+	want=$(sed -n 's/^version:\t*//p' <<<"$show")_$rev
+	missing=
+	for p in $(sed -n 's/^\(pkgname\|subpackages\):\t*//p' <<<"$show"); do
+		q=(xbps-query -i --repository="$idx" -R "$p")
+		[ "$("${q[@]}" -p pkgver 2>/dev/null)" = "$p-$want" ] || continue
+		missing+=$("${q[@]}" -p shlib-requires |
+			awk 'NR == FNR { if (!/^#/) have[$1]; next } !($1 in have) { printf " %s", $1 }' common/shlibs -)
+	done
+	if [ -z "$missing" ]; then
+		echo "$pkg: up to date"
+		exit 0
+	fi
+	echo "$pkg: revbump, published build needs$missing"
+	title="$pkg: revbump for soname bumps."
+	git checkout -qB "update/$pkg" master
+	sed -i "s/^revision=.*/revision=$((rev + 1))/" "$template"
+fi
 
-title="$pkg: update to $new."
 # Only the template: setup.sh's set_mirror.sh leaves etc/xbps.d modified.
 git commit -qm "$title" -- "$template"
 git push -qf origin "update/$pkg"
